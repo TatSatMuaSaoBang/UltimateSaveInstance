@@ -3,20 +3,24 @@
 
 ## Usage
 ```lua
-local prepass = loadstring(game:HttpGet("https://raw.githubusercontent.com/RiseBlox/UltimateSaveInstance/main/prepass.luau", true))()
+local usiprepass = loadstring(game:HttpGet("https://raw.githubusercontent.com/RiseBlox/UltimateSaveInstance/main/prepass.luau", true))()
 
-local Options = {} -- Full list @ https://github.com/RiseBlox/UltimateSaveInstance/wiki
+local Options = {} -- USI options, docs: https://github.com/RiseBlox/UltimateSaveInstance/wiki/Options-reference
 
 local PrepassOptions = {
-    RequestsPerMinute = 1350,
-    MaxInFlight       = 30,
-    ApiUrl            = "https://api.lua.expert/decompile",
-    Verbose           = true,
-    SkipPrepass       = false, -- skip cache warm-up, go straight to USI
-    SkipSaveInstance  = false, -- run only the prepass, don't call USI
+    RequestsPerMinute  = 480, -- lua.expert v2 limit is 500 requests per minute
+    MaxInFlight        = 30,
+    ApiUrl             = "https://api.lua.expert/v1/decompile",
+    DecompilerOptions  = nil, -- lua.expert v2 options, see https://blog.lua.expert/posts/v2/
+    IgnoreCache        = false, -- ignore saved results, but still save new ones
+    CacheFolder        = "usiprepass_cache",
+    CacheExpirySeconds = 7 * 24 * 60 * 60,
+    Verbose            = true,
+    SkipPrepass        = false, -- skip cache warm-up, go straight to USI
+    SkipSaveInstance   = false, -- run only the prepass, don't call USI
 }
 
-prepass(Options, PrepassOptions)
+usiprepass(Options, PrepassOptions)
 ```
 
 <details>
@@ -36,7 +40,7 @@ prepass(Options, PrepassOptions)
 </details>
 
 ## Credits
-- [luau](https://github.com/luau/UniversalSynSaveInstance) - UniversalSynSaveInstance
+- [phoriah](https://codeberg.org/phoriah/UniversalSynSaveInstance) - UniversalSynSaveInstance
 - [RealSlimShady2000](https://sirmemegithub.com/RealSlimShady2000/SaveInstance420Edition) - SaveInstance420Edition
 - [centerepic](https://gitlab.com/centerepic/ussiprepass) - SaveInstance Prepass
 - [lua.expert](https://lua.expert) - Lua(u) Decompiler
