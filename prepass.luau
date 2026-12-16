@@ -1,4 +1,5 @@
 assert(getscriptbytecode, "executor does not support getscriptbytecode")
+assert(getgenv, "executor does not support getgenv")
 
 local HttpRequest = request or http_request
 assert(HttpRequest, "executor does not support an http request function")
@@ -29,20 +30,24 @@ local function IsCoreInstance(o)
     return false
 end
 
+-- Saver commit this loader was written against (RiseBlox/UltimateSaveInstance, main on 2026-12-16).
+-- The saver still downloads its own src/UniversalMethodFinder.luau from main.
+local SaverCommit = "950a710ea2bcc24a003a6c243422acd6534bb268"
+
 local Config = {
     -- The v2 endpoint documents a limit of 500 requests per minute.
     RequestsPerMinute = 480,
     MaxInFlight = 30,
     RequestTimeout = 20,
-    -- Transient failures (timeouts, network errors, HTTP 408/429/5xx) are retried.
-    MaxRetries = 2,
-    RetryDelay = 2, -- seconds; multiplied by the attempt number, or the server's Retry-After.
+    MaxRetries = 2, -- Extra attempts after a timeout, 429, 5xx or unusable body.
     ApiUrl  = "https://api.lua.expert/v1/decompile",
     DecompilerOptions = nil, -- Optional v2 options, merged by the server.
     IgnoreCache = false,
     CacheFolder = "usiprepass_cache",
     CacheExpirySeconds = 7 * 24 * 60 * 60,
     Verbose = true,
+    -- true or a folder name: also write every gathered script as a .lua file.
+    DumpScripts = false,
 }
 
 local DefaultConfig = {}
@@ -50,131 +55,50 @@ for k, v in next, Config do
     DefaultConfig[k] = v
 end
 
--- Base64 ---------------------------------------------------------------
-
-local B64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-local B64Codes = table.create(64)
-for i = 0, 63 do
-    B64Codes[i] = string.byte(B64Alphabet, i + 1)
-end
-
-local UseBuffer = type(buffer) == "table"
-    and type(buffer.fromstring) == "function"
-    and type(buffer.create) == "function"
-    and type(buffer.tostring) == "function"
-    and type(buffer.readu8) == "function"
-    and type(buffer.writeu8) == "function"
-
--- Fallback used when the executor has no usable base64 function. The previous
--- bit-string version needed ~1.3 s of unyielding CPU per MB; this one needs ~30 ms.
-local function Base64Lua(Data)
-    local N = #Data
-    if N == 0 then return "" end
-    local Full = N - N % 3
-    local Rem = N - Full
-    local rshift, band = bit32.rshift, bit32.band
-
-    if UseBuffer then
-        local Src = buffer.fromstring(Data)
-        local Dst = buffer.create((Full / 3 + (Rem > 0 and 1 or 0)) * 4)
-        local i, o = 0, 0
-        while i < Full do
-            local v = buffer.readu8(Src, i) * 65536 + buffer.readu8(Src, i + 1) * 256 + buffer.readu8(Src, i + 2)
-            buffer.writeu8(Dst, o, B64Codes[rshift(v, 18)])
-            buffer.writeu8(Dst, o + 1, B64Codes[band(rshift(v, 12), 63)])
-            buffer.writeu8(Dst, o + 2, B64Codes[band(rshift(v, 6), 63)])
-            buffer.writeu8(Dst, o + 3, B64Codes[band(v, 63)])
-            i += 3
-            o += 4
+local function Base64Encode(Data)
+    if base64_encode then return base64_encode(Data) end
+    local B = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    return ((Data:gsub(".", function(x)
+        local R, Byte = "", x:byte()
+        for i = 8, 1, -1 do
+            R = R .. (Byte % 2 ^ i - Byte % 2 ^ (i - 1) > 0 and "1" or "0")
         end
-        if Rem == 1 then
-            local v = buffer.readu8(Src, i) * 65536
-            buffer.writeu8(Dst, o, B64Codes[rshift(v, 18)])
-            buffer.writeu8(Dst, o + 1, B64Codes[band(rshift(v, 12), 63)])
-            buffer.writeu8(Dst, o + 2, 61)
-            buffer.writeu8(Dst, o + 3, 61)
-        elseif Rem == 2 then
-            local v = buffer.readu8(Src, i) * 65536 + buffer.readu8(Src, i + 1) * 256
-            buffer.writeu8(Dst, o, B64Codes[rshift(v, 18)])
-            buffer.writeu8(Dst, o + 1, B64Codes[band(rshift(v, 12), 63)])
-            buffer.writeu8(Dst, o + 2, B64Codes[band(rshift(v, 6), 63)])
-            buffer.writeu8(Dst, o + 3, 61)
-        end
-        return buffer.tostring(Dst)
-    end
-
-    local Byte, Char = string.byte, string.char
-    local Parts, P = table.create(math.ceil(N / 3)), 0
-    for i = 1, Full, 3 do
-        local a, b, c = Byte(Data, i, i + 2)
-        local v = a * 65536 + b * 256 + c
-        P += 1
-        Parts[P] = Char(B64Codes[rshift(v, 18)], B64Codes[band(rshift(v, 12), 63)], B64Codes[band(rshift(v, 6), 63)], B64Codes[band(v, 63)])
-    end
-    if Rem == 1 then
-        local v = Byte(Data, Full + 1) * 65536
-        P += 1
-        Parts[P] = Char(B64Codes[rshift(v, 18)], B64Codes[band(rshift(v, 12), 63)], 61, 61)
-    elseif Rem == 2 then
-        local a, b = Byte(Data, Full + 1, Full + 2)
-        local v = a * 65536 + b * 256
-        P += 1
-        Parts[P] = Char(B64Codes[rshift(v, 18)], B64Codes[band(rshift(v, 12), 63)], B64Codes[band(rshift(v, 6), 63)], 61)
-    end
-    return table.concat(Parts)
-end
-
--- Executors disagree on where their base64 encoder lives and some mishandle
--- binary data, so a candidate is only used if it encodes a binary probe correctly.
-local B64Probe = "\0\1\2\255\254"
-local B64Expected = "AAEC//4="
-
-local function ResolveBase64Encoder()
-    local Ok, Candidates = pcall(function()
-        return {
-            crypt and crypt.base64encode or false,
-            crypt and crypt.base64_encode or false,
-            crypt and crypt.base64 and crypt.base64.encode or false,
-            base64 and base64.encode or false,
-            base64_encode or false,
-            base64encode or false,
-        }
-    end)
-    if Ok then
+        return R
+    end) .. "0000"):gsub("%d%d%d?%d?%d?%d?", function(x)
+        if #x < 6 then return "" end
+        local C = 0
         for i = 1, 6 do
-            local Fn = Candidates[i]
-            if type(Fn) == "function" then
-                local CallOk, Out = pcall(Fn, B64Probe)
-                if CallOk and Out == B64Expected then
-                    return Fn
-                end
-            end
+            C = C + (x:sub(i, i) == "1" and 2 ^ (6 - i) or 0)
         end
-    end
-    return Base64Lua
+        return B:sub(C + 1, C + 1)
+    end) .. ({ "", "==", "=" })[#Data % 3 + 1])
 end
-
-local Base64Encode = ResolveBase64Encoder()
 
 local WriteFile  = writefile  or write_file
 local ReadFile   = readfile   or read_file
 local DeleteFile = delfile    or del_file or remove_file
 local MakeFolder = makefolder or make_folder
 
--- Hashing --------------------------------------------------------------
-
 local TWO32 = 4294967296
-local BitXor = bit32.bxor
+local FnvPrimeA = 16777619
+local FnvPrimeB = 16777259
+local BitXor    = bit32 and bit32.bxor
 
--- Two FNV-1a accumulators (different offset and prime) give a 64-bit key from
--- one pass. The primes are 2^24 + 403 and 2^24 + 43, so x * prime mod 2^32 is
--- x * 403 + (x mod 256) * 2^24; every intermediate stays below 2^53, which keeps
--- the arithmetic exact without a function call per byte.
---
--- It hashes bytes, not 32-bit words: xoring a whole word into an FNV state lets
--- bit 31 of any word influence only bit 31 of the result, so inputs that differ
--- only in high bits collide (two flipped top bits cancelled out exactly).
-local function HashPair(Data)
+local function Xor32(A, B)
+    if BitXor then
+        return BitXor(A, B)
+    end
+    return (A + B) % TWO32
+end
+
+local function Mul32(A, B)
+    local AL, AH = A % 65536, math.floor(A / 65536)
+    local BL, BH = B % 65536, math.floor(B / 65536)
+    return (AL * BL + ((AH * BL + AL * BH) % 65536) * 65536) % TWO32
+end
+
+-- Two independent FNV-1a accumulators give a 64-bit key from one pass.
+local function HashPairBytes(Data)
     local A, B = 2166136261, 84696351
     local Byte = string.byte
     local N = #Data
@@ -182,34 +106,86 @@ local function HashPair(Data)
 
     while i + 7 <= N do
         local b1, b2, b3, b4, b5, b6, b7, b8 = Byte(Data, i, i + 7)
-        local x, y
-        x = BitXor(A, b1); A = (x * 403 + (x % 256) * 16777216) % TWO32
-        y = BitXor(B, b1); B = (y * 43 + (y % 256) * 16777216) % TWO32
-        x = BitXor(A, b2); A = (x * 403 + (x % 256) * 16777216) % TWO32
-        y = BitXor(B, b2); B = (y * 43 + (y % 256) * 16777216) % TWO32
-        x = BitXor(A, b3); A = (x * 403 + (x % 256) * 16777216) % TWO32
-        y = BitXor(B, b3); B = (y * 43 + (y % 256) * 16777216) % TWO32
-        x = BitXor(A, b4); A = (x * 403 + (x % 256) * 16777216) % TWO32
-        y = BitXor(B, b4); B = (y * 43 + (y % 256) * 16777216) % TWO32
-        x = BitXor(A, b5); A = (x * 403 + (x % 256) * 16777216) % TWO32
-        y = BitXor(B, b5); B = (y * 43 + (y % 256) * 16777216) % TWO32
-        x = BitXor(A, b6); A = (x * 403 + (x % 256) * 16777216) % TWO32
-        y = BitXor(B, b6); B = (y * 43 + (y % 256) * 16777216) % TWO32
-        x = BitXor(A, b7); A = (x * 403 + (x % 256) * 16777216) % TWO32
-        y = BitXor(B, b7); B = (y * 43 + (y % 256) * 16777216) % TWO32
-        x = BitXor(A, b8); A = (x * 403 + (x % 256) * 16777216) % TWO32
-        y = BitXor(B, b8); B = (y * 43 + (y % 256) * 16777216) % TWO32
+        A = Mul32(Xor32(A, b1), FnvPrimeA)
+        B = Mul32(Xor32(B, b1), FnvPrimeB)
+        A = Mul32(Xor32(A, b2), FnvPrimeA)
+        B = Mul32(Xor32(B, b2), FnvPrimeB)
+        A = Mul32(Xor32(A, b3), FnvPrimeA)
+        B = Mul32(Xor32(B, b3), FnvPrimeB)
+        A = Mul32(Xor32(A, b4), FnvPrimeA)
+        B = Mul32(Xor32(B, b4), FnvPrimeB)
+        A = Mul32(Xor32(A, b5), FnvPrimeA)
+        B = Mul32(Xor32(B, b5), FnvPrimeB)
+        A = Mul32(Xor32(A, b6), FnvPrimeA)
+        B = Mul32(Xor32(B, b6), FnvPrimeB)
+        A = Mul32(Xor32(A, b7), FnvPrimeA)
+        B = Mul32(Xor32(B, b7), FnvPrimeB)
+        A = Mul32(Xor32(A, b8), FnvPrimeA)
+        B = Mul32(Xor32(B, b8), FnvPrimeB)
         i += 8
     end
 
     while i <= N do
         local b = Byte(Data, i)
-        local x = BitXor(A, b); A = (x * 403 + (x % 256) * 16777216) % TWO32
-        local y = BitXor(B, b); B = (y * 43 + (y % 256) * 16777216) % TWO32
+        A = Mul32(Xor32(A, b), FnvPrimeA)
+        B = Mul32(Xor32(B, b), FnvPrimeB)
         i += 1
     end
 
     return A, B
+end
+
+-- buffer.readu32 folds four bytes per call, which removes most of the
+-- per-byte interpreter overhead of the string.byte path.
+local BufferLib = buffer
+local UseBufferHash = type(BufferLib) == "table"
+    and type(BufferLib.fromstring) == "function"
+    and type(BufferLib.len) == "function"
+    and type(BufferLib.readu32) == "function"
+    and type(BufferLib.readu8) == "function"
+
+local function HashPairWords(Data)
+    local Buf = BufferLib.fromstring(Data)
+    local N = BufferLib.len(Buf)
+    local A, B = 2166136261, 84696351
+    local i = 0
+
+    while i + 15 < N do
+        local w1 = BufferLib.readu32(Buf, i)
+        local w2 = BufferLib.readu32(Buf, i + 4)
+        local w3 = BufferLib.readu32(Buf, i + 8)
+        local w4 = BufferLib.readu32(Buf, i + 12)
+        A = Mul32(Xor32(A, w1), FnvPrimeA)
+        B = Mul32(Xor32(B, w1), FnvPrimeB)
+        A = Mul32(Xor32(A, w2), FnvPrimeA)
+        B = Mul32(Xor32(B, w2), FnvPrimeB)
+        A = Mul32(Xor32(A, w3), FnvPrimeA)
+        B = Mul32(Xor32(B, w3), FnvPrimeB)
+        A = Mul32(Xor32(A, w4), FnvPrimeA)
+        B = Mul32(Xor32(B, w4), FnvPrimeB)
+        i += 16
+    end
+
+    while i + 3 < N do
+        local w = BufferLib.readu32(Buf, i)
+        A = Mul32(Xor32(A, w), FnvPrimeA)
+        B = Mul32(Xor32(B, w), FnvPrimeB)
+        i += 4
+    end
+
+    while i < N do
+        local b = BufferLib.readu8(Buf, i)
+        A = Mul32(Xor32(A, b), FnvPrimeA)
+        B = Mul32(Xor32(B, b), FnvPrimeB)
+        i += 1
+    end
+
+    return A, B
+end
+
+local HashPair = HashPairBytes
+if UseBufferHash then
+    HashPair = HashPairWords
 end
 
 local function HashString(Data)
@@ -249,8 +225,6 @@ local function OptionsSignature(Options)
     return table.concat(Parts, "\1")
 end
 
--- Disk cache -----------------------------------------------------------
-
 local FileCacheState
 local FileCacheFolder
 local FileCacheWarned = false
@@ -275,7 +249,8 @@ local function CachePath(Key)
     return Config.CacheFolder .. "/" .. Key .. ".json"
 end
 
--- A 200 response can still carry an empty body or a proxy error page.
+-- A 200 response can still carry an empty body, a proxy error page or a JSON
+-- error object. Luau source cannot start with "<" or "{".
 local function IsUsableSource(Body)
     if type(Body) ~= "string" then
         return false
@@ -283,7 +258,7 @@ local function IsUsableSource(Body)
     if not Body:find("%S") then
         return false
     end
-    if Body:match("^%s*<") then
+    if Body:match("^%s*[<{]") then
         return false
     end
     return true
@@ -301,7 +276,7 @@ local function ReadCacheEntry(Key)
 
     local Decoded, Entry = pcall(HttpService.JSONDecode, HttpService, Raw)
     local Created = Decoded and type(Entry) == "table" and tonumber(Entry.created)
-    local Source = type(Entry) == "table" and Entry.source
+    local Source = Decoded and type(Entry) == "table" and Entry.source
     if not Created or not IsUsableSource(Source) then
         if DeleteFile then pcall(DeleteFile, Path) end
         return nil
@@ -330,14 +305,10 @@ end
 
 local MemoryCache = {}
 local KeyByBytecode = {}
-local OptionsTag -- Hash of the decompiler options; reset whenever Config is replaced.
 
--- The length is part of the key as a cheap extra guard against hash collisions.
 local function CacheKey(Bytecode)
-    if not OptionsTag then
-        OptionsTag = HashString(OptionsSignature(Config.DecompilerOptions)):sub(1, 8)
-    end
-    return HashString(Bytecode) .. "-" .. ("%x"):format(#Bytecode) .. "-" .. OptionsTag
+    local OptionsKey = HashString(OptionsSignature(Config.DecompilerOptions))
+    return HashString(Bytecode) .. "-" .. OptionsKey:sub(1, 8)
 end
 
 -- The prepass and the decompile hook both key the same bytecode. Reuse the
@@ -352,12 +323,13 @@ local function CacheKeyFor(Bytecode)
 end
 
 local function LookupCached(Key)
+    if Config.IgnoreCache then
+        -- Still reuse what this session fetched.
+        return MemoryCache[Key]
+    end
     local Hit = MemoryCache[Key]
     if Hit then
         return Hit
-    end
-    if Config.IgnoreCache then
-        return nil
     end
     Hit = ReadCacheEntry(Key)
     if Hit then
@@ -371,41 +343,37 @@ local function StoreCached(Key, Source)
     WriteCacheEntry(Key, Source)
 end
 
--- API ------------------------------------------------------------------
-
 -- os.clock() is a monotonic wall clock in Luau (QueryPerformanceCounter,
 -- mach_absolute_time, CLOCK_MONOTONIC), despite the docs calling it CPU time.
 local NextSlot = 0
 
+-- Loops because a 429 can push NextSlot forward while a worker is waiting.
+local BlockedUntil = 0
+
 local function AcquireRateSlot()
     local MinGap = 60 / Config.RequestsPerMinute
     local Now = os.clock()
-    local MySlot = NextSlot > Now and NextSlot or Now
+    local MySlot = math.max(NextSlot, BlockedUntil, Now)
     NextSlot = MySlot + MinGap
-    local Delay = MySlot - Now
-    if Delay > 0 then
+    while true do
+        local Delay = math.max(MySlot, BlockedUntil) - os.clock()
+        if Delay <= 0 then return end
         task.wait(Delay)
     end
 end
 
-local function OneLine(Text, Max)
-    return (tostring(Text):gsub("%s+", " "):sub(1, Max or 200))
-end
-
-local function HeaderValue(Headers, Name)
-    if type(Headers) ~= "table" then
-        return nil
-    end
-    for k, v in next, Headers do
-        if type(k) == "string" and k:lower() == Name then
-            return v
+local function RetryAfterSeconds(Response)
+    local Headers = Response.Headers
+    if type(Headers) ~= "table" then return nil end
+    for Name, Value in next, Headers do
+        if type(Name) == "string" and Name:lower() == "retry-after" then
+            return tonumber(Value)
         end
     end
     return nil
 end
 
--- Returns Ok, BodyOrReason, Retry, RetryAfter. Retry is false, true, or "rate"
--- when the server asked everyone to slow down.
+-- Returns Ok, BodyOrReason, Retryable, RetryAfter.
 local function SendOnce(Body)
     AcquireRateSlot()
 
@@ -434,35 +402,28 @@ local function SendOnce(Body)
     end
 
     if not Result.Ok then
-        return false, OneLine(Result.Res), true
+        return false, tostring(Result.Res), true
     end
     local Response = Result.Res
     if type(Response) ~= "table" then
-        return false, OneLine(Response), true
+        return false, tostring(Response), true
     end
-
-    local Status = Response.StatusCode or Response.status_code
-    local Text = Response.Body or Response.body
+    local Status = Response.StatusCode
     if Status ~= 200 then
-        local Retry = false
-        if Status == 429 then
-            Retry = "rate"
-        elseif Status == 408 or (type(Status) == "number" and Status >= 500) then
-            Retry = true
-        end
-        local After = tonumber(HeaderValue(Response.Headers or Response.headers, "retry-after"))
-        return false, ("HTTP %s: %s"):format(tostring(Status), OneLine(Text)), Retry, After
+        local Retryable = Status == 429 or (type(Status) == "number" and Status >= 500)
+        local Wait = Status == 429 and RetryAfterSeconds(Response) or nil
+        return false, ("HTTP %s: %s"):format(tostring(Status), tostring(Response.Body)), Retryable, Wait
     end
-    if not IsUsableSource(Text) then
+    if not IsUsableSource(Response.Body) then
         return false, "unusable response body", true
     end
-    return true, Text
+    return true, Response.Body
 end
 
 local function DecompileViaAPI(Bytecode)
     local EncodedOk, EncodedScript = pcall(Base64Encode, Bytecode)
-    if not EncodedOk or type(EncodedScript) ~= "string" then
-        return false, OneLine(EncodedOk and "base64 encoder returned no string" or EncodedScript)
+    if not EncodedOk then
+        return false, tostring(EncodedScript)
     end
 
     local RequestBody = { script = EncodedScript }
@@ -472,29 +433,28 @@ local function DecompileViaAPI(Bytecode)
 
     local BodyOk, Body = pcall(HttpService.JSONEncode, HttpService, RequestBody)
     if not BodyOk then
-        return false, OneLine(Body)
+        return false, tostring(Body)
     end
 
-    local Attempts = 1 + Config.MaxRetries
-    local Ok, Result, Retry, After
-    for Attempt = 1, Attempts do
-        -- Each attempt takes its own slot, so retries count against the rate limit.
-        Ok, Result, Retry, After = SendOnce(Body)
-        if Ok or not Retry or Attempt == Attempts then
+    local Reason = "not attempted"
+    for Attempt = 0, Config.MaxRetries do
+        local Ok, Result, Retryable, RetryAfter = SendOnce(Body)
+        if Ok then
+            return true, Result
+        end
+        Reason = Result
+        if not Retryable or Attempt == Config.MaxRetries then
             break
         end
-
-        local Delay = math.min(After or (Config.RetryDelay * Attempt), 30)
-        if Retry == "rate" then
-            -- Push the shared slot clock so every worker backs off, not just this one.
-            local ResumeAt = os.clock() + Delay
-            if ResumeAt > NextSlot then
-                NextSlot = ResumeAt
-            end
+        local Backoff = math.clamp(RetryAfter or 2 ^ Attempt, 1, 60)
+        if Reason:sub(1, 8) == "HTTP 429" then
+            -- The limit is shared, so every worker has to back off.
+            BlockedUntil = math.max(BlockedUntil, os.clock() + Backoff)
+        else
+            task.wait(Backoff)
         end
-        task.wait(Delay)
     end
-    return Ok, Result
+    return false, Reason
 end
 
 local function RunPool(Items, Worker)
@@ -535,64 +495,111 @@ local function ResolveName(o)
     return (Ok2 and Short) or "<unknown>"
 end
 
-local function GatherUniqueScripts(Scope)
-    local Objs = {}
-
-    local function Consider(o)
-        if o:IsA("LuaSourceContainer") and not IsCoreInstance(o) then
-            local IsServer = o:IsA("Script") and (o.RunContext == Enum.RunContext.Legacy or o.RunContext == Enum.RunContext.Server)
-            if not IsServer then
-                Objs[#Objs + 1] = cloneref(o)
-            end
-        end
+-- Same rule the saver uses: these have no bytecode on the client.
+-- LocalScript inherits from Script, so it has to be tested first.
+local function IsServerScript(o)
+    if o:IsA("LocalScript") then
+        return o.RunContext == Enum.RunContext.Server
     end
-
-    -- Everything under game: ReplicatedFirst/Storage, StarterGui, StarterPlayer,
-    -- StarterPack, Workspace and the live LocalPlayer (PlayerGui, PlayerScripts, Backpack).
-    for _, o in next, game:GetDescendants() do
-        Consider(o)
-    end
-
-    -- Modules that were required, wherever they ended up.
-    if getloadedmodules then
-        local OkM, Mods = pcall(getloadedmodules)
-        if OkM and type(Mods) == "table" then
-            for _, m in next, Mods do
-                if not IsCoreInstance(m) then
-                    Objs[#Objs + 1] = cloneref(m)
-                end
-            end
-        end
-    end
-
-    -- Scripts and modules with no parent. Only worth fetching when the save will
-    -- include them (USSI's NilInstances option), otherwise they just burn API quota.
-    if Scope and Scope.IncludeNil and getnilinstances then
-        local OkN, Nils = pcall(getnilinstances)
-        if OkN and type(Nils) == "table" then
-            for _, n in next, Nils do
-                pcall(function()
-                    Consider(n)
-                    for _, d in next, n:GetDescendants() do
-                        Consider(d)
-                    end
-                end)
-            end
-        end
-    end
-
-    local Seen, Unique = {}, {}
-    for _, o in next, Objs do
-        local Ok, Bc = pcall(getscriptbytecode, o)
-        if Ok and type(Bc) == "string" and Bc ~= "" and not Seen[Bc] then
-            Seen[Bc] = true
-            Unique[#Unique + 1] = { Bytecode = Bc, Name = ResolveName(o) }
-        end
-    end
-    return Unique
+    return o:IsA("Script") and o.RunContext ~= Enum.RunContext.Client
 end
 
--- Progress UI ----------------------------------------------------------
+local function IsWantedScript(o)
+    return o:IsA("LuaSourceContainer")
+        and o.ClassName ~= "CoreScript"
+        and not IsCoreInstance(o)
+        and not IsServerScript(o)
+end
+
+local function CallList(Fn)
+    if not Fn then return {} end
+    local Ok, List = pcall(Fn)
+    if Ok and type(List) == "table" then
+        return List
+    end
+    return {}
+end
+
+local function IsScript(o)
+    return o:IsA("LuaSourceContainer")
+end
+
+-- Instances are kept as returned, without cloneref: the saver looks them up as
+-- keys of SourceCache, and a cloneref'd copy is a different key.
+-- With Targets only those trees are searched, otherwise the whole client.
+local function GatherScripts(Targets)
+    local Seen, Scripts, ServerScripts = {}, {}, 0
+
+    local function Consider(o)
+        if typeof(o) ~= "Instance" or Seen[o] then return end
+        Seen[o] = true
+        local Ok, Is = pcall(IsScript, o)
+        if not (Ok and Is) then return end
+        local ServerOk, Server = pcall(IsServerScript, o)
+        if ServerOk and Server then
+            ServerScripts += 1
+            return
+        end
+        local WantedOk, Wanted = pcall(IsWantedScript, o)
+        if WantedOk and Wanted then
+            Scripts[#Scripts + 1] = o
+        end
+    end
+
+    local function ConsiderTree(Root)
+        if typeof(Root) ~= "Instance" then return end
+        Consider(Root)
+        local Ok, Descendants = pcall(function() return Root:GetDescendants() end)
+        if Ok then
+            for _, o in next, Descendants do
+                Consider(o)
+            end
+        end
+    end
+
+    if Targets then
+        for _, Target in next, Targets do
+            ConsiderTree(Target)
+        end
+        return Scripts, ServerScripts
+    end
+
+    ConsiderTree(game)
+
+    -- Nil-parented trees are outside game, so walk each one.
+    for _, Root in next, CallList(getnilinstances) do
+        ConsiderTree(Root)
+    end
+
+    for _, Source in next, { getscripts, getrunningscripts, getloadedmodules } do
+        for _, o in next, CallList(Source) do
+            Consider(o)
+        end
+    end
+
+    return Scripts, ServerScripts
+end
+
+-- One entry per unique bytecode, holding every instance that shares it.
+local function GroupByBytecode(Scripts)
+    local ByBytecode, Groups, Unreadable = {}, {}, {}
+    for _, o in next, Scripts do
+        local Ok, Bc = pcall(getscriptbytecode, o)
+        if Ok and type(Bc) == "string" and Bc ~= "" then
+            local Group = ByBytecode[Bc]
+            if not Group then
+                Group = { Bytecode = Bc, Name = ResolveName(o), Instances = {} }
+                ByBytecode[Bc] = Group
+                Groups[#Groups + 1] = Group
+            end
+            Group.Instances[#Group.Instances + 1] = o
+        else
+            Unreadable[#Unreadable + 1] = ("%s (%s)"):format(
+                ResolveName(o), Ok and "empty bytecode" or tostring(Bc))
+        end
+    end
+    return Groups, Unreadable
+end
 
 local NoOpUi = { Update = function() end, Destroy = function() end }
 
@@ -671,11 +678,15 @@ local function CreateProgressUI(Total)
         end)
     end)
 
-    if not Ok then
+    local function Destroy()
         if Connection then pcall(function() Connection:Disconnect() end) end
         for _, d in next, Objects do
             pcall(function() d:Remove() end)
         end
+    end
+
+    if not Ok then
+        Destroy()
         return NoOpUi
     end
 
@@ -685,54 +696,80 @@ local function CreateProgressUI(Total)
             State.Dispatched = Dispatched
             if ScriptName then State.Name = ScriptName end
         end,
-        Destroy = function()
-            if Connection then pcall(function() Connection:Disconnect() end) end
-            for _, d in next, Objects do
-                pcall(function() d:Remove() end)
-            end
-        end,
+        Destroy = Destroy,
     }
 end
 
--- Prepass --------------------------------------------------------------
-
-local function Prepass(Scope)
-    -- Scripts that have not replicated yet would be missed.
-    pcall(function()
-        if not game:IsLoaded() then
-            game.Loaded:Wait()
-        end
-    end)
-
-    local Unique = GatherUniqueScripts(Scope)
-    -- Start the largest requests first so the last dispatch is not the slowest.
-    table.sort(Unique, function(a, b) return #a.Bytecode > #b.Bytecode end)
-    local Total = #Unique
-    if Config.Verbose then
-        print(("[prepass] %d unique scripts"):format(Total))
+-- The executor's own decompiler, captured once so that running this loader
+-- again does not treat the previous hook as the original.
+local function PrepassState()
+    local Env = getgenv()
+    if not Env.UsiPrepassState then
+        Env.UsiPrepassState = { Original = Env.decompile }
     end
-    if Total == 0 then return end
+    return Env.UsiPrepassState
+end
+
+local function OriginalDecompiler()
+    return PrepassState().Original
+end
+
+-- Returns { [Instance] = source } for the saver's SourceCache option, plus the
+-- list of scripts it gathered.
+local function Prepass(Targets)
+    local Scripts, ServerScripts = GatherScripts(Targets)
+    local Groups, Unreadable = GroupByBytecode(Scripts)
+    -- Start the largest requests first so the last dispatch is not the slowest.
+    table.sort(Groups, function(a, b) return #a.Bytecode > #b.Bytecode end)
+    local Total = #Groups
+    local SourceCache = {}
+    if Config.Verbose then
+        print(("[prepass] %d scripts, %d unique, %d without readable bytecode"):format(
+            #Scripts, Total, #Unreadable))
+        for i = 1, math.min(#Unreadable, 10) do
+            warn("[prepass] unreadable: " .. Unreadable[i])
+        end
+        if ServerScripts > 0 then
+            print(("[prepass] %d server scripts left out: the client never receives their code"):format(
+                ServerScripts))
+        end
+    end
+    if Total == 0 then return SourceCache, Scripts end
 
     local Ui = CreateProgressUI(Total)
     local Cached, Fetched, Failed, Completed, Dispatched = 0, 0, 0, 0, 0
+    local HasExecutorDecompiler = OriginalDecompiler() ~= nil
 
-    local PoolOk, PoolError = pcall(RunPool, Unique, function(Item)
+    RunPool(Groups, function(Item)
         Dispatched += 1
         Ui:Update(Completed, Dispatched, Item.Name)
 
         local Key = CacheKeyFor(Item.Bytecode)
-        if LookupCached(Key) then
+        local Source = LookupCached(Key)
+        if Source then
             Cached += 1
         else
             local Ok, Body = DecompileViaAPI(Item.Bytecode)
             if Ok then
+                Source = Body
                 StoreCached(Key, Body)
                 Fetched += 1
             else
                 Failed += 1
                 if Config.Verbose then
-                    warn(("[prepass] decompile failed for %s: %s"):format(Item.Name, OneLine(Body)))
+                    warn(("[prepass] decompile failed for %s: %s"):format(Item.Name, tostring(Body)))
                 end
+                -- With an executor decompiler, leave the script out so the saver
+                -- calls the hook, which falls back to it.
+                if not HasExecutorDecompiler then
+                    Source = "-- decompile failed: " .. tostring(Body):gsub("%s+", " "):sub(1, 200)
+                end
+            end
+        end
+
+        if Source then
+            for _, o in next, Item.Instances do
+                SourceCache[o] = Source
             end
         end
 
@@ -740,28 +777,48 @@ local function Prepass(Scope)
         Ui:Update(Completed, Dispatched, Item.Name)
     end)
 
-    -- Always remove the overlay, even if the pool itself errored.
     Ui:Destroy()
-    if not PoolOk then
-        warn("[prepass] aborted: " .. tostring(PoolError))
-    end
 
     if Config.Verbose then
-        print(("[prepass] %d scripts: %d from cache, %d fetched, %d failed"):format(
+        print(("[prepass] %d unique: %d from cache, %d fetched, %d failed"):format(
             Total, Cached, Fetched, Failed))
     end
+    return SourceCache, Scripts
 end
 
--- decompile() hook -----------------------------------------------------
+local function DumpScripts(Scripts, SourceCache)
+    local Folder = type(Config.DumpScripts) == "string" and Config.DumpScripts or "usiprepass_scripts"
+    if not WriteFile then
+        warn("[prepass] cannot dump scripts: the executor has no writefile")
+        return
+    end
+    if MakeFolder then
+        pcall(MakeFolder, Folder) -- Fails when the folder already exists.
+    end
 
-local HookInstalled = false
+    local Used, Written = {}, 0
+    for _, o in next, Scripts do
+        local Source = SourceCache[o]
+        if not Source then
+            local Ok, Result = pcall(getgenv().decompile, o)
+            Source = Ok and Result or ("-- decompile failed: " .. tostring(Result))
+        end
+        local Name = ResolveName(o):gsub('[<>:"/\\|%?%*%c]', "_"):sub(1, 150)
+        local Lower = Name:lower()
+        Used[Lower] = (Used[Lower] or 0) + 1
+        if Used[Lower] > 1 then
+            Name = ("%s (%d)"):format(Name, Used[Lower])
+        end
+        if pcall(WriteFile, Folder .. "/" .. Name .. ".lua", tostring(Source)) then
+            Written += 1
+        end
+    end
+    print(("[prepass] wrote %d of %d scripts to %s"):format(Written, #Scripts, Folder))
+end
+
 local function InstallDecompileHook()
-    if HookInstalled then return end
-    HookInstalled = true
-
-    local OldDecompile = getgenv().decompile
-    -- Extra arguments (options, timeouts) are passed through to the original.
-    getgenv().decompile = function(Scr, ...)
+    local OldDecompile = OriginalDecompiler()
+    getgenv().decompile = function(Scr)
         local Ok, Bc = pcall(getscriptbytecode, Scr)
         if Ok and type(Bc) == "string" and Bc ~= "" then
             local Key = CacheKeyFor(Bc)
@@ -771,7 +828,7 @@ local function InstallDecompileHook()
             end
 
             if OldDecompile then
-                return OldDecompile(Scr, ...)
+                return OldDecompile(Scr)
             end
 
             local Good, Body = DecompileViaAPI(Bc)
@@ -779,119 +836,345 @@ local function InstallDecompileHook()
                 StoreCached(Key, Body)
                 return Body
             end
-            return "-- decompile failed: " .. OneLine(Body)
+            local Reason = tostring(Body):gsub("%s+", " "):sub(1, 200)
+            return "-- decompile failed: " .. Reason
         end
 
         if OldDecompile then
-            return OldDecompile(Scr, ...)
+            return OldDecompile(Scr)
         end
         return "-- could not read script bytecode"
     end
 end
 
--- Entry point ----------------------------------------------------------
-
-local function FetchText(Url)
-    local Ok, Body = pcall(game.HttpGet, game, Url, true)
-    if Ok and type(Body) == "string" and Body ~= "" then
-        return Body
-    end
-    -- Not every executor implements game:HttpGet; request() is already required above.
-    local ReqOk, Res = pcall(HttpRequest, { Url = Url, Method = "GET" })
-    if ReqOk and type(Res) == "table" then
-        local Status = Res.StatusCode or Res.status_code
-        local Text = Res.Body or Res.body
-        if Status == 200 and type(Text) == "string" and Text ~= "" then
-            return Text
-        end
-    end
-    error(("could not download %s (%s)"):format(Url, OneLine(Ok and "empty response" or Body)), 0)
-end
-
--- USSI treats option names as case-insensitive and accepts older aliases, so the
--- prepass has to read them the same way to know what the save will contain.
-local function OptionValue(Options, ...)
-    if type(Options) ~= "table" then
-        return nil
-    end
-    local Wanted = {}
-    for _, Name in next, { ... } do
-        Wanted[Name:lower()] = true
-    end
-    for k, v in next, Options do
-        if type(k) == "string" and Wanted[k:lower()] then
-            return v
+-- Saver option names are case-insensitive.
+local function ReadOption(Options, Wanted)
+    if type(Options) ~= "table" then return nil end
+    Wanted = Wanted:lower()
+    for Key, Value in next, Options do
+        if type(Key) == "string" and Key:lower() == Wanted then
+            return Value
         end
     end
     return nil
 end
 
-local function ScopeFromOptions(Options, PrepassOptions)
-    local Scope = {
-        IncludeNil = OptionValue(Options, "NilInstances", "SaveNilInstances") == true,
-        DecompileOff = OptionValue(Options, "Decompile", "DecompileScripts") == false
-            or OptionValue(Options, "noscripts", "NullifyScripts") == true,
+local function IsDecompileDisabled(Options)
+    return ReadOption(Options, "Decompile") == false
+        or ReadOption(Options, "DecompileScripts") == false
+        or ReadOption(Options, "noscripts") == true
+        or ReadOption(Options, "NullifyScripts") == true
+end
+
+-- "ReplicatedStorage.Modules" or "game.Players.LocalPlayer.PlayerGui".
+-- A name that itself contains a dot needs the Instance passed instead.
+local function ResolvePath(Path)
+    local Current = game
+    local Index = 0
+    for Segment in Path:gmatch("[^%.]+") do
+        Index += 1
+        if not (Index == 1 and Segment == "game") then
+            local Child
+            if Current.ClassName == "DataModel" then
+                local Name = Segment == "workspace" and "Workspace" or Segment
+                local Ok, Service = pcall(game.FindService, game, Name)
+                Child = (Ok and Service) or Current:FindFirstChild(Name)
+            elseif Current.ClassName == "Players" and Segment == "LocalPlayer" then
+                Child = Current.LocalPlayer
+            else
+                Child = Current:FindFirstChild(Segment)
+            end
+            assert(Child, ("[prepass] target %q: cannot find %q"):format(Path, Segment))
+            Current = Child
+        end
+    end
+    return Current
+end
+
+-- Separates what to take from how to save it. Returns a saver option table and
+-- the requested instances (none means a whole-place save).
+local function SplitRequest(Options, Targets)
+    local SaverOptions, Requested = {}, {}
+
+    local function Request(Value)
+        if type(Value) == "string" then
+            Value = ResolvePath(Value)
+        end
+        assert(typeof(Value) == "Instance",
+            "[prepass] a target must be an Instance or a path string, got " .. typeof(Value))
+        if Value.ClassName ~= "DataModel" then
+            Requested[#Requested + 1] = Value
+        end
+    end
+
+    if typeof(Options) == "Instance" then
+        Request(Options)
+    elseif type(Options) == "string" then
+        SaverOptions.FilePath = Options
+    elseif type(Options) == "table" then
+        for Key, Value in next, Options do
+            if type(Key) == "number" then
+                Request(Value)
+            elseif type(Key) == "string" and Key:lower() == "object" then
+                if Value then Request(Value) end
+            else
+                SaverOptions[Key] = Value
+            end
+        end
+    end
+
+    if Targets ~= nil then
+        if type(Targets) ~= "table" then
+            Targets = { Targets }
+        end
+        -- An empty list is a failed lookup, not a request for the whole place.
+        assert(next(Targets), "[prepass] Targets is empty")
+        for _, Value in next, Targets do
+            Request(Value)
+        end
+    end
+
+    return SaverOptions, Requested
+end
+
+-- A requested service stands for its children, so the model file does not hold
+-- a second copy of a service. A target inside another target is dropped, because
+-- the saver can move it out of its parent or write it twice.
+local function NormalizeTargets(Requested, ExpandServices)
+    local Expanded = {}
+    for _, Target in next, Requested do
+        local Parent = Target.Parent
+        if ExpandServices and Parent and Parent.ClassName == "DataModel" then
+            for _, Child in next, Target:GetChildren() do
+                Expanded[#Expanded + 1] = Child
+            end
+        else
+            Expanded[#Expanded + 1] = Target
+        end
+    end
+
+    local Wanted = {}
+    for _, o in next, Expanded do
+        Wanted[o] = true
+    end
+
+    local Result, Added = {}, {}
+    for _, o in next, Expanded do
+        local Ancestor = o.Parent
+        while Ancestor and not Wanted[Ancestor] do
+            Ancestor = Ancestor.Parent
+        end
+        if not Ancestor and not Added[o] then
+            Added[o] = true
+            Result[#Result + 1] = o
+        end
+    end
+    return Result
+end
+
+local function TouchesCharacter(Requested)
+    local Players = game:GetService("Players")
+    for _, Player in next, Players:GetPlayers() do
+        local Character = Player.Character
+        if Character then
+            for _, Target in next, Requested do
+                if Target == Character or Target:IsDescendantOf(Character) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function SharedDefaults()
+    return {
+        -- In the saver, true means "ignore the flag and save the object anyway".
+        -- false drops every Archivable = false object and everything under it.
+        IgnoreNotArchivable = true,
+        DecompileIgnore = {}, -- the saver skips TextChatService by default
+        -- Has to outlast the hook's own retries.
+        DecompileTimeout = (Config.RequestTimeout + 5) * (Config.MaxRetries + 1),
     }
-    if PrepassOptions.IncludeNilInstances ~= nil then
-        Scope.IncludeNil = PrepassOptions.IncludeNilInstances == true
-    end
-    return Scope
 end
 
-local function Positive(Value, Fallback)
-    Value = tonumber(Value)
-    if Value and Value > 0 then
-        return Value
-    end
-    return Fallback
+local function PlaceDefaults()
+    local Defaults = SharedDefaults()
+    Defaults.NilInstances = true       -- objects and scripts parented to nil
+    Defaults.IsolateLocalPlayer = true -- PlayerGui, Backpack, PlayerScripts
+    return Defaults
 end
 
-return function(Options, PrepassOptions)
-    PrepassOptions = PrepassOptions or {}
-    local Fresh: { [string]: any } = {}
+local function ModelDefaults(Requested)
+    local Defaults = SharedDefaults()
+    -- Otherwise the saver drops PlayerGui, PlayerScripts and Player targets.
+    Defaults.SaveNotCreatable = true
+    -- Otherwise the saver skips player characters.
+    if TouchesCharacter(Requested) then
+        Defaults.SavePlayerCharacters = true
+    end
+    return Defaults
+end
+
+-- The saver files everything getnilinstances() returns directly under its
+-- "Nil Instances" folder. If the executor also returns descendants, that pulls
+-- them out of their models; if it returns in-game objects, it pulls them out of
+-- the game tree. This passes on only the roots of nil trees.
+local NilAnchor = "for _, instance in global_container.getnilinstances() do"
+local NilReplacement = [==[local NilList = global_container.getnilinstances()
+local NilSet = {}
+for _, o in NilList do
+    local class = ClassList[o.ClassName]
+    if not (o:IsA("ServiceProvider") or class and class.Service) then
+        NilSet[o] = true
+    end
+end
+local NilRoots = {}
+for _, o in NilList do
+    if not o:IsDescendantOf(game) then
+        local above = o.Parent
+        while above and not NilSet[above] do
+            above = above.Parent
+        end
+        if not above then
+            table.insert(NilRoots, o)
+        end
+    end
+end
+for _, instance in NilRoots do]==]
+
+local function PatchSaver(Code)
+    local Start, Stop = Code:find(NilAnchor, 1, true)
+    if not Start then
+        warn("[prepass] this saver differs from the pinned commit: nil-instance fix not applied")
+        return Code
+    end
+    return Code:sub(1, Start - 1) .. NilReplacement .. Code:sub(Stop + 1)
+end
+
+-- The saver keeps state in getgenv().USSI. A call that errored early leaves it
+-- returning from every later call without a message, and its script cache keeps
+-- failed and timed-out decompiles for the rest of the session.
+local function ResetSaverState()
+    local Ussi = getgenv().USSI
+    if type(Ussi) == "table" then
+        Ussi.Running = nil
+        Ussi.SavedFiles = nil
+        Ussi.ScriptCache = nil
+    end
+end
+
+-- With streaming on, parts the client was never sent do not exist to be saved.
+local function WarnIfStreaming()
+    local Ok, Streaming = pcall(function() return workspace.StreamingEnabled end)
+    if Ok and Streaming then
+        warn("[prepass] StreamingEnabled is on: only what this client has received can be saved. "
+            .. "Move through the areas you want before saving.")
+    end
+end
+
+local function LoadSaver(PrepassOptions)
+    local RepoURL = PrepassOptions.UssiRepoURL
+        or ("https://raw.githubusercontent.com/RiseBlox/UltimateSaveInstance/" .. SaverCommit .. "/")
+    local ScriptName = PrepassOptions.UssiScript or "saveinstance"
+
+    local Code, LastError
+    for Attempt = 1, 3 do
+        local Ok, Result = pcall(game.HttpGet, game, RepoURL .. ScriptName .. ".luau", true)
+        if Ok and IsUsableSource(Result) then
+            Code = Result
+            break
+        end
+        LastError = Result
+        task.wait(Attempt)
+    end
+    assert(Code, "cannot download the saver: " .. tostring(LastError))
+
+    local Chunk, CompileError = loadstring(PatchSaver(Code), ScriptName)
+    assert(Chunk, "cannot compile the saver: " .. tostring(CompileError))
+    return Chunk()
+end
+
+local function Run(Options, PrepassOptions)
+    local Fresh = {}
     for k, v in next, DefaultConfig do
         Fresh[k] = v
     end
     for k, v in next, PrepassOptions do
         Fresh[k] = v
     end
-
-    -- A zero or negative value would divide by zero or stall the pool forever.
-    Fresh.RequestsPerMinute = Positive(Fresh.RequestsPerMinute, DefaultConfig.RequestsPerMinute)
-    Fresh.MaxInFlight = math.floor(Positive(Fresh.MaxInFlight, DefaultConfig.MaxInFlight))
-    Fresh.RequestTimeout = Positive(Fresh.RequestTimeout, DefaultConfig.RequestTimeout)
-    Fresh.RetryDelay = Positive(Fresh.RetryDelay, DefaultConfig.RetryDelay)
-    Fresh.MaxRetries = math.max(0, math.floor(tonumber(Fresh.MaxRetries) or DefaultConfig.MaxRetries))
     Config = Fresh
 
     -- Keys depend on DecompilerOptions, so drop keys from an earlier call.
     KeyByBytecode = {}
-    OptionsTag = nil
+    MemoryCache = {}
 
     InstallDecompileHook()
 
-    local Scope = ScopeFromOptions(Options, PrepassOptions)
-    if PrepassOptions.SkipPrepass then
-        -- Caller asked for no prepass.
-    elseif Scope.DecompileOff then
+    local SaverOptions, Requested = SplitRequest(Options, PrepassOptions.Targets)
+    local Targets
+    if #Requested > 0 then
+        Targets = NormalizeTargets(Requested, ReadOption(SaverOptions, "IsModel") ~= false)
+        assert(#Targets > 0, "[prepass] the requested targets have nothing in them")
         if Config.Verbose then
-            print("[prepass] Decompile is disabled in the save options; skipping the prepass")
+            for _, Target in next, Targets do
+                print(("[prepass] taking %s (%s)"):format(ResolveName(Target), Target.ClassName))
+            end
         end
-    else
-        Prepass(Scope)
+    end
+
+    WarnIfStreaming()
+
+    local SourceCache = {}
+    if not PrepassOptions.SkipPrepass and not IsDecompileDisabled(SaverOptions) then
+        local Scripts
+        SourceCache, Scripts = Prepass(Targets)
+        if Config.DumpScripts then
+            DumpScripts(Scripts, SourceCache)
+        end
+    elseif Config.DumpScripts then
+        warn("[prepass] DumpScripts needs the prepass and decompiling, both left on")
     end
 
     if PrepassOptions.SkipSaveInstance then
+        return SourceCache
+    end
+
+    local UserSources = ReadOption(SaverOptions, "SourceCache")
+    if type(UserSources) == "table" then
+        for o, Source in next, UserSources do
+            SourceCache[o] = Source
+        end
+    end
+
+    ResetSaverState()
+    local ultimatesaveinstance = LoadSaver(PrepassOptions)
+
+    -- The saver applies its arguments in order, so the caller's options override
+    -- the defaults, and the last table overrides both.
+    if not Targets then
+        return ultimatesaveinstance(PlaceDefaults(), SaverOptions, { SourceCache = SourceCache })
+    end
+
+    return ultimatesaveinstance(ModelDefaults(Requested), SaverOptions, Targets, {
+        SourceCache = SourceCache,
+        mode = "invalidmode", -- save the listed instances and nothing else
+        IsModel = ReadOption(SaverOptions, "IsModel"), -- the list turns this on
+    })
+end
+
+return function(Options, PrepassOptions)
+    -- Two saves at once would write over each other.
+    local State = PrepassState()
+    if State.Thread and coroutine.status(State.Thread) ~= "dead" then
+        warn("[prepass] a save is already running")
         return
     end
-
-    local RepoURL = PrepassOptions.UssiRepoURL or "https://raw.githubusercontent.com/RiseBlox/UltimateSaveInstance/main/"
-    local ScriptName = PrepassOptions.UssiScript or "saveinstance"
-    local Loader, LoadError = loadstring(FetchText(RepoURL .. ScriptName .. ".luau"), ScriptName)
-    if not Loader then
-        error(("could not compile %s: %s"):format(ScriptName, tostring(LoadError)), 0)
+    State.Thread = coroutine.running()
+    local Results = table.pack(xpcall(Run, debug.traceback, Options, PrepassOptions or {}))
+    State.Thread = nil
+    if not Results[1] then
+        error(Results[2], 0)
     end
-    local ultimatesaveinstance = Loader()
-
-    return ultimatesaveinstance(Options or {})
+    return table.unpack(Results, 2, Results.n)
 end
